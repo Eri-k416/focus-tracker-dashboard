@@ -5,9 +5,13 @@ import threading
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from pathlib import Path
+import pandas as pd
 
 import paho.mqtt.client as mqtt
+import joblib
 
+MODEL_PATH = Path(__file__).resolve().parent / "buzzer_kmeans_model.joblib"
 MQTT_BROKER = "broker.hivemq.com"
 MQTT_PORT = 1883
 
@@ -29,9 +33,73 @@ CSV_HEADERS = [
     "Time",
 ]
 
+CLUSTER_ACTION_MAP = {
+    0: {"buzzer": False, "brightness": 200},
+    1: {"buzzer": True, "brightness": 80},
+}
+
+pipeline = None
+feature_cols = ["jarak", "Intensitas_cahaya"]
+profiles = None
+
+try:
+    bundle = joblib.load(MODEL_PATH)
+    if isinstance(bundle, dict):
+        pipeline = bundle.get("pipeline")
+        feature_cols = list(bundle.get("features", feature_cols))
+        profiles = bundle.get("profiles")
+    else:
+        pipeline = bundle
+
+    if pipeline is None or not hasattr(pipeline, "predict"):
+        raise ValueError("Loaded artifact does not contain a valid estimator with .predict()")
+except Exception as exc:
+    print(f"[WARN] Could not load model ({MODEL_PATH}): {exc}")
+    pipeline = None
+
 state_lock = threading.Lock()
 latest_telemetry = None
 
+CLUSTER_ACTION_MAP = {
+    0: {"buzzer": False, "brightness": 200},
+    1: {"buzzer": True, "brightness": 80},
+}
+
+def compute_fallback_command(jarak: float, cahaya: float, penalty_time: int) -> dict:
+    buzzer = bool(jarak > DISTANCE_LIMIT_CM and penalty_time > 10)
+    if cahaya < DARK_LIGHT_LIMIT:
+        brightness = int(max(0, min(255, round((DARK_LIGHT_LIMIT - cahaya) * 4.5))))
+    else:
+        brightness = 0
+    return {"buzzer": buzzer, "brightness": brightness}
+
+def determine_actuator_payload(jarak: float, intensitas_cahaya: float, penalty_time: int = 0) -> dict:
+    if pipeline is None:
+        fallback = compute_fallback_command(jarak, intensitas_cahaya, penalty_time)
+        return {**fallback, "cluster": None, "source": "fallback"}
+
+    # Build feature row dynamically using the exact feature names saved during training
+    row_data = {
+        "jarak": jarak,
+        "Intensitas_cahaya": intensitas_cahaya,
+        "cahaya": intensitas_cahaya,
+        "penalty_time": penalty_time,
+    }
+    input_df = pd.DataFrame([{col: row_data.get(col, 0.0) for col in feature_cols}])
+
+    cluster_id = int(pipeline.predict(input_df)[0])
+    action = CLUSTER_ACTION_MAP.get(cluster_id)
+
+    if action is None:
+        fallback = compute_fallback_command(jarak, intensitas_cahaya, penalty_time)
+        return {**fallback, "cluster": cluster_id, "source": "fallback_unmapped_cluster"}
+
+    return {
+        "buzzer": bool(action["buzzer"]),
+        "brightness": int(max(0, min(255, action["brightness"]))),
+        "cluster": cluster_id,
+        "source": "kmeans",
+    }
 
 def ensure_csv_exists(filepath: str):
     if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
@@ -125,11 +193,15 @@ def main():
                 print("[WAIT] No telemetry received yet...")
                 continue
 
-            cmd_payload = compute_command(
+            decision = determine_actuator_payload(
                 jarak=snap["jarak"],
-                cahaya=snap["cahaya"],
+                intensitas_cahaya=snap["cahaya"],
                 penalty_time=snap["penalty_time"],
             )
+            cmd_payload = {
+                "buzzer": decision["buzzer"],
+                "brightness": decision["brightness"],
+            }
             client.publish(TOPIC_CMD, json.dumps(cmd_payload), qos=0)
 
             now = datetime.now(WIB)
